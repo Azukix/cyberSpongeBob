@@ -1,0 +1,56 @@
+name: Build ESP32-C3 Firmware (.bin)
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Arduino CLI
+        uses: arduino/setup-arduino-cli@v2
+
+      - name: Install ESP32-C3 core and libraries
+        run: |
+          arduino-cli config init
+          arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32
+          arduino-cli lib install "Adafruit GFX Library"
+          arduino-cli lib install "Adafruit ST7735 and ST7789 Library"
+
+      - name: Compile sketch (with USB CDC enabled)
+        run: |
+          mkdir -p build_out
+          arduino-cli compile \
+            --fqbn esp32:esp32:esp32c3:CDCOnBoot=cdc \
+            --output-dir build_out \
+            bikini_glow_c3_st7789
+
+      - name: Merge into single flashable binary (0x0)
+        run: |
+          python3 -m pip install --quiet esptool
+          if [ -f build_out/bikini_glow_c3_st7789.ino.merged.bin ]; then
+            cp build_out/bikini_glow_c3_st7789.ino.merged.bin bikini_glow_merged.bin
+          else
+            BOOT_APP0=$(find "$HOME/.arduino15/packages/esp32" -name boot_app0.bin | head -n 1)
+            python3 -m esptool --chip esp32c3 merge_bin \
+              -o bikini_glow_merged.bin \
+              --flash_mode dio --flash_freq 80m --flash_size 4MB \
+              0x0 build_out/bikini_glow_c3_st7789.ino.bootloader.bin \
+              0x8000 build_out/bikini_glow_c3_st7789.ino.partitions.bin \
+              0xe000 "$BOOT_APP0" \
+              0x10000 build_out/bikini_glow_c3_st7789.ino.bin
+          fi
+          ls -lh bikini_glow_merged.bin
+
+      - name: Upload merged .bin artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bikini-glow-esp32c3-bin
+          path: bikini_glow_merged.bin
