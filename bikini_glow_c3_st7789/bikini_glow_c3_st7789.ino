@@ -1,12 +1,17 @@
 /*
- * ESP32-C3 + 1.54" ST7789 (8针: GND VCC SCL SDA RES DC CS BLK) + MPU6050
+ * ESP32-C3 SuperMini + 1.54" ST7789 (8针) + MPU6050 + 实体按键
  * 风格：深海黑底微光荧光线稿风（精致 NPC 全随机版）
  *
- * 更新要点：
- *   - 派大星改为荧光粉色（#FF7EB6）+ 绿紫花纹短裤 + 可爱眉眼
- *   - 深海比奇堡模式的海绵宝宝不拿渔网（只有抓水母小游戏模式才举渔网）
- *   - 全面精细化海绵宝宝、派大星、章鱼哥、蟹老板、小蜗、魔鬼鱼及 6 种深海鱼的线条造型
- *   - 无固定站桩角色，全部 12 种角色/鱼随机漫游出现
+ * 已按你的实物接线图（fishtank-v2-wiring-v2.jpg）完全对应引脚：
+ *   [ST7789]            [MPU6050]           [按键]
+ *   BL   -> GPIO 5      SDA -> GPIO 8       一脚 -> GPIO 1
+ *   SCL  -> GPIO 6      SCL -> GPIO 9       另一脚 -> GND
+ *   SDA  -> GPIO 7      VCC -> 3.3V         （短按按键可直接切换 5 个模式！）
+ *   CS   -> GPIO 10     GND -> GND
+ *   RST  -> GPIO 4
+ *   DC   -> GPIO 3
+ *   VCC  -> 3.3V
+ *   GND  -> GND
  */
 
 #include <WiFi.h>
@@ -18,16 +23,19 @@
 #include <math.h>
 #include <sys/time.h>
 
-#define TFT_CS    7
-#define TFT_DC    3
-#define TFT_RST   10
-#define TFT_SCLK  4
-#define TFT_MOSI  6
+// ===================== 严格对应你的接线图 =====================
 #define TFT_BLK   5
+#define TFT_SCLK  6
+#define TFT_MOSI  7
+#define TFT_CS    10
+#define TFT_RST   4
+#define TFT_DC    3
 
-#define MPU_SDA   0
-#define MPU_SCL   1
+#define MPU_SDA   8
+#define MPU_SCL   9
 #define MPU_ADDR  0x68
+
+#define BTN_PIN   1
 
 #define SCREEN_W  240
 #define SCREEN_H  240
@@ -59,10 +67,10 @@ const uint16_t C_WHITE  = 0xFFFF;
 
 const uint16_t FW_COLORS[6] = { C_CYAN, C_PURPLE, C_PINK, C_GOLD, C_GREEN, C_WHITE };
 
-volatile int g_mode = 0, g_fwType = 0, g_clkTheme = 0, g_bri = 230;
-volatile bool g_redraw = true, g_mpuOk = false, g_sleep = false;
+volatile int g_mode = 0, g_fwType = 0, g_clkTheme = 0, g_bri = 235;
+volatile bool g_redraw = true, g_mpuOk = false, g_sleep = false, g_autoFlipSleep = false;
 float g_tiltX = 0.0f, g_tiltY = 0.0f, g_tempC = 26.0f;
-unsigned long g_lastShake = 0, g_lastMpu = 0;
+unsigned long g_lastShake = 0, g_lastMpu = 0, g_lastBtn = 0;
 
 float g_sbX = 104.0f, g_sbY = 160.0f;
 int g_sbPrevX = 104, g_sbPrevY = 160, g_score = 0, g_prevScore = -1, g_swingTimer = 0;
@@ -117,8 +125,11 @@ void readMPU() {
   g_tiltY = g_tiltY * 0.76f + constrain(gfy * 1.5f, -1.0f, 1.0f) * 0.24f;
   g_tempC = g_tempC * 0.9f + (rt / 340.0f + 36.53f) * 0.1f;
 
-  bool down = (gfz < -0.78f);
-  if (down != g_sleep) { g_sleep = down; analogWrite(TFT_BLK, g_sleep ? 0 : g_bri); }
+  // 默认关闭扣放自动息屏，防止 MPU6050 装反导致一开机屏幕纯黑（可在网页手动开启）
+  if (g_autoFlipSleep) {
+    bool down = (gfz < -0.78f);
+    if (down != g_sleep) { g_sleep = down; analogWrite(TFT_BLK, g_sleep ? 0 : g_bri); }
+  }
 
   float mag = sqrtf(gfx * gfx + gfy * gfy + gfz * gfz);
   if (mag > 2.0f && millis() - g_lastShake > 850) {
@@ -128,29 +139,20 @@ void readMPU() {
   }
 }
 
-// 精致海绵宝宝（withNet=false 用于比奇堡，withNet=true 用于抓水母小游戏）
 void drawSpongeBob(int x, int y, int dir, bool withNet, bool erase, bool swing) {
   if (erase) { tft.fillRect(x - 24, y - 24, withNet ? 76 : 50, 56, C_BG); return; }
-
-  // 腿 & 鞋子
   tft.drawFastVLine(x - 6, y + 14, 10, C_SPONGE);
   tft.drawFastVLine(x + 6, y + 14, 10, C_SPONGE);
   tft.drawRoundRect(x - 11, y + 23, 7, 4, 1, C_SPONGE);
   tft.drawRoundRect(x + 4, y + 23, 7, 4, 1, C_SPONGE);
-
-  // 圆润海绵身体 & 小孔
   tft.drawRoundRect(x - 14, y - 18, 28, 26, 3, C_SPONGE);
   tft.drawCircle(x - 9, y - 12, 2, C_SPONGE);
   tft.drawCircle(x + 10, y - 10, 1, C_SPONGE);
   tft.drawCircle(x - 9, y + 2, 1, C_SPONGE);
-
-  // 白衬衫 + 短裤 + 红领带
   tft.drawFastHLine(x - 14, y + 7, 28, C_WHITE);
   tft.drawFastHLine(x - 14, y + 11, 28, C_WHITE);
   tft.drawRect(x - 13, y + 11, 26, 4, C_SPONGE);
   tft.drawTriangle(x - 2, y + 7, x + 2, y + 7, x, y + 15, C_CORAL);
-
-  // 大眼睛 + 瞳孔 + 笑容 + 大门牙
   tft.drawCircle(x - 5, y - 7, 4, C_WHITE);
   tft.drawCircle(x + 5, y - 7, 4, C_WHITE);
   tft.fillCircle(x - 4, y - 7, 1, C_CYAN);
@@ -159,10 +161,7 @@ void drawSpongeBob(int x, int y, int dir, bool withNet, bool erase, bool swing) 
   tft.drawFastHLine(x - 5, y + 2, 10, C_SPONGE);
   tft.drawRect(x - 3, y + 3, 2, 3, C_WHITE);
   tft.drawRect(x + 1, y + 3, 2, 3, C_WHITE);
-
-  // 左手
   tft.drawLine(x - 14, y - 1, x - 20, y - 6, C_SPONGE);
-
   if (withNet) {
     int ny = swing ? -18 : -8;
     tft.drawLine(x + 14, y - 1, x + 30, y + ny, C_SPONGE);
@@ -173,7 +172,6 @@ void drawSpongeBob(int x, int y, int dir, bool withNet, bool erase, bool swing) 
   }
 }
 
-// 精致粉色派大星（荧光粉 + 绿短裤 + 紫色花纹点）
 void drawPatrick(int x, int y) {
   tft.drawLine(x, y - 24, x - 8, y - 3, C_PAT);
   tft.drawLine(x, y - 24, x + 8, y - 3, C_PAT);
@@ -186,13 +184,9 @@ void drawPatrick(int x, int y) {
   tft.drawLine(x - 11, y + 24, x - 3, y + 18, C_PAT);
   tft.drawLine(x + 11, y + 24, x + 3, y + 18, C_PAT);
   tft.drawFastHLine(x - 3, y + 18, 6, C_PAT);
-
-  // 绿短裤 + 紫点
   tft.drawRect(x - 10, y + 11, 20, 7, C_LIME);
   tft.fillCircle(x - 5, y + 14, 1, C_PURPLE);
   tft.fillCircle(x + 5, y + 15, 1, C_PURPLE);
-
-  // 眼睛 & 眉毛 & 笑容
   tft.drawCircle(x - 3, y - 8, 3, C_WHITE);
   tft.drawCircle(x + 3, y - 8, 3, C_WHITE);
   tft.fillRect(x - 4, y - 9, 2, 2, C_WHITE);
@@ -233,76 +227,67 @@ void spawnActor(int forcedType) {
 }
 
 void drawActor(int x, int y, uint8_t tp, int dir, bool erase) {
-  if (tp == 0) { drawSpongeBob(x, y, dir, false, erase, false); return; } // 比奇堡不拿渔网
+  if (tp == 0) { drawSpongeBob(x, y, dir, false, erase, false); return; }
   if (erase) { tft.fillRect(x - 30, y - 28, 60, 58, C_BG); return; }
 
   switch (tp) {
     case 1: drawPatrick(x, y); break;
-    case 2: // 精致章鱼哥
+    case 2:
       tft.drawRoundRect(x - 10, y - 24, 20, 20, 9, C_TEAL);
       tft.drawRoundRect(x - 3, y - 10, 6, 11, 2, C_TEAL);
-      tft.drawCircle(x - 4, y - 14, 2, C_WHITE);
-      tft.drawCircle(x + 4, y - 14, 2, C_WHITE);
+      tft.drawCircle(x - 4, y - 14, 2, C_WHITE); tft.drawCircle(x + 4, y - 14, 2, C_WHITE);
       tft.drawFastHLine(x - 6, y - 15, 12, C_TEAL);
       tft.drawRoundRect(x - 6, y + 3, 12, 10, 2, C_GOLD);
       for (int i = -2; i <= 2; i += 2) tft.drawFastVLine(x + i * 2, y + 13, 11, C_TEAL);
       break;
-    case 3: // 精致蟹老板
+    case 3:
       tft.drawRoundRect(x - 12, y - 6, 24, 16, 6, C_CORAL);
-      tft.drawLine(x - 5, y - 6, x - 6, y - 17, C_CORAL);
-      tft.drawLine(x + 5, y - 6, x + 6, y - 17, C_CORAL);
-      tft.drawCircle(x - 6, y - 18, 2, C_CORAL);
-      tft.drawCircle(x + 6, y - 18, 2, C_CORAL);
-      tft.drawCircle(x - 18, y - 7, 5, C_CORAL);
-      tft.drawCircle(x + 18, y - 7, 5, C_CORAL);
+      tft.drawLine(x - 5, y - 6, x - 6, y - 17, C_CORAL); tft.drawLine(x + 5, y - 6, x + 6, y - 17, C_CORAL);
+      tft.drawCircle(x - 6, y - 18, 2, C_CORAL); tft.drawCircle(x + 6, y - 18, 2, C_CORAL);
+      tft.drawCircle(x - 18, y - 7, 5, C_CORAL); tft.drawCircle(x + 18, y - 7, 5, C_CORAL);
       tft.drawFastHLine(x - 11, y + 6, 22, C_CYAN);
-      tft.drawFastVLine(x - 7, y + 10, 10, C_CORAL);
-      tft.drawFastVLine(x + 7, y + 10, 10, C_CORAL);
+      tft.drawFastVLine(x - 7, y + 10, 10, C_CORAL); tft.drawFastVLine(x + 7, y + 10, 10, C_CORAL);
       break;
-    case 4: // 精致小蜗
-      tft.drawCircle(x - dir * 3, y - 4, 10, C_PINK);
-      tft.drawCircle(x - dir * 3, y - 4, 6, C_PINK);
-      tft.drawCircle(x - dir * 3, y - 4, 2, C_PINK);
-      tft.drawFastHLine(x - 13, y + 6, 26, C_CYAN);
+    case 4:
+      tft.drawCircle(x - dir * 3, y - 4, 10, C_PINK); tft.drawCircle(x - dir * 3, y - 4, 6, C_PINK);
+      tft.drawCircle(x - dir * 3, y - 4, 2, C_PINK); tft.drawFastHLine(x - 13, y + 6, 26, C_CYAN);
       tft.drawLine(x + dir * 10, y + 5, x + dir * 13, y - 9, C_CYAN);
       tft.drawLine(x + dir * 6, y + 5, x + dir * 8, y - 10, C_CYAN);
-      tft.drawCircle(x + dir * 13, y - 10, 2, C_CYAN);
-      tft.drawCircle(x + dir * 8, y - 11, 2, C_CYAN);
+      tft.drawCircle(x + dir * 13, y - 10, 2, C_CYAN); tft.drawCircle(x + dir * 8, y - 11, 2, C_CYAN);
       break;
-    case 5: // 魔鬼鱼
+    case 5:
       tft.drawTriangle(x + dir * 22, y, x - dir * 15, y - 11, x - dir * 15, y + 7, C_CYAN);
       tft.drawLine(x - dir * 15, y - 2, x - dir * 28, y + 3, C_CYAN);
       tft.fillRect(x + dir * 12, y - 2, 2, 2, C_WHITE);
       break;
-    case 6: // 热带圆鱼
+    case 6:
       tft.drawRoundRect(x - 10, y - 5, 20, 11, 5, C_CYAN);
       tft.drawTriangle(x - dir * 10, y, x - dir * 17, y - 5, x - dir * 17, y + 5, C_CYAN);
-      tft.drawFastVLine(x, y - 4, 9, C_CYAN);
-      tft.fillRect(x + dir * 5, y - 2, 2, 2, C_WHITE);
+      tft.drawFastVLine(x, y - 4, 9, C_CYAN); tft.fillRect(x + dir * 5, y - 2, 2, 2, C_WHITE);
       break;
-    case 7: // 深海灯笼鱼
+    case 7:
       tft.drawCircle(x, y, 8, C_PURPLE);
       tft.drawTriangle(x - dir * 8, y, x - dir * 15, y - 5, x - dir * 15, y + 5, C_PURPLE);
       tft.drawLine(x + dir * 5, y - 7, x + dir * 14, y - 12, C_PURPLE);
       tft.fillCircle(x + dir * 15, y - 9, 2, C_GOLD);
       break;
-    case 8: // 河豚
+    case 8:
       tft.drawCircle(x, y, 8, C_GOLD);
       tft.drawFastHLine(x - 12, y, 4, C_GOLD); tft.drawFastHLine(x + 8, y, 4, C_GOLD);
       tft.drawFastVLine(x, y - 12, 4, C_GOLD); tft.drawFastVLine(x, y + 8, 4, C_GOLD);
       tft.drawCircle(x + dir * 3, y - 2, 2, C_GOLD);
       break;
-    case 9: // 小鲨鱼
+    case 9:
       tft.drawTriangle(x + dir * 20, y, x - dir * 16, y - 7, x - dir * 16, y + 7, C_BLUE);
       tft.drawTriangle(x, y - 4, x - dir * 5, y - 13, x - dir * 9, y - 3, C_BLUE);
       tft.drawTriangle(x - dir * 16, y, x - dir * 24, y - 7, x - dir * 24, y + 7, C_BLUE);
       break;
-    case 10: // 神仙鱼
+    case 10:
       tft.drawTriangle(x + dir * 11, y, x - dir * 4, y - 14, x - dir * 4, y + 14, C_PINK);
       tft.drawFastVLine(x - dir * 1, y - 10, 20, C_PINK);
       tft.drawTriangle(x - dir * 4, y, x - dir * 13, y - 4, x - dir * 13, y + 4, C_PINK);
       break;
-    case 11: // 海马
+    case 11:
       tft.drawCircle(x, y - 8, 4, C_GREEN); tft.drawFastHLine(x + dir * 4, y - 8, 6, C_GREEN);
       tft.drawFastVLine(x, y - 4, 14, C_GREEN); tft.drawCircle(x - dir * 2, y + 11, 3, C_GREEN);
       break;
@@ -427,7 +412,7 @@ input[type=range]{width:100%;accent-color:var(--cy)}
 .lb{font-size:12px;color:#7e93b3;margin-bottom:7px;display:flex;justify-content:space-between}
 </style></head><body><div class="w">
 <h1>BikiniGlow <span style="font-size:11px;color:var(--cy)" id="inf">ST7789</span></h1>
-<div class="card"><div class="lb"><span>切换纯净模式</span><span>全随机生态</span></div>
+<div class="card"><div class="lb"><span>切换纯净模式（按键亦可切换）</span><span>全随机生态</span></div>
 <div class="g5" id="mb">
 <button data-m="0" class="a">比奇堡</button><button data-m="1">抓水母</button>
 <button data-m="2">烟花</button><button data-m="3">番茄钟</button><button data-m="4">时钟</button>
@@ -448,9 +433,10 @@ input[type=range]{width:100%;accent-color:var(--cy)}
 <div class="card"><div class="lb"><span>番茄钟 / 时钟 / 游戏 / 亮度</span></div>
 <div class="g2" style="margin-bottom:8px"><button onclick="api('/pomo?a=toggle')">开始/暂停番茄钟</button><button onclick="api('/pomo?a=reset')">重置番茄钟</button></div>
 <div class="g2" style="margin-bottom:8px"><button onclick="clk=1-clk;api('/set?clk='+clk)">切换时钟配色</button><button onclick="api('/resetscore')">重置抓水母分</button></div>
-<input type="range" min="30" max="255" value="230" onchange="api('/set?bri='+this.value)"></div>
+<div class="g2" style="margin-bottom:8px"><button id="flipBtn" onclick="fl=1-fl;this.classList.toggle('a',fl);api('/set?flip='+fl)">扣放息屏：关</button><button onclick="api('/set?bri=255')">恢复最亮</button></div>
+<input type="range" min="30" max="255" value="235" onchange="api('/set?bri='+this.value)"></div>
 </div><script>
-let clk=0;const api=u=>fetch(u).catch(()=>{});
+let clk=0,fl=0;const api=u=>fetch(u).catch(()=>{});
 api('/time?ts='+(Math.floor(Date.now()/1000)-(new Date().getTimezoneOffset()*60)));
 setInterval(()=>fetch('/st').then(r=>r.json()).then(d=>document.getElementById('inf').textContent=`${d.t.toFixed(1)}°C · 分${d.s}`).catch(()=>{}),4000);
 const grp=(id,at,p)=>document.querySelectorAll(`#${id} button[${at}]`).forEach(b=>b.onclick=()=>{document.querySelectorAll(`#${id} button[${at}]`).forEach(x=>x.classList.remove('a'));b.classList.add('a');api(`/set?${p}=${b.getAttribute(at)}`);});
@@ -467,6 +453,7 @@ void setupRoutes() {
     if (server.hasArg("mode")) { g_mode = constrain(server.arg("mode").toInt(), 0, 4); g_redraw = true; }
     if (server.hasArg("fw")) g_fwType = constrain(server.arg("fw").toInt(), 0, 6);
     if (server.hasArg("clk")) { g_clkTheme = server.arg("clk").toInt() ? 1 : 0; g_prevMin = -1; }
+    if (server.hasArg("flip")) { g_autoFlipSleep = (server.arg("flip").toInt() == 1); if (!g_autoFlipSleep) { g_sleep = false; analogWrite(TFT_BLK, g_bri); } }
     if (server.hasArg("bri")) { g_bri = constrain(server.arg("bri").toInt(), 30, 255); if (!g_sleep) analogWrite(TFT_BLK, g_bri); }
     server.send(200, "text/plain", "OK");
   });
@@ -480,11 +467,14 @@ void setupRoutes() {
 
 void setup() {
   Serial.begin(115200);
-  pinMode(TFT_BLK, OUTPUT); analogWrite(TFT_BLK, g_bri);
+  pinMode(TFT_BLK, OUTPUT);
+  analogWrite(TFT_BLK, g_bri);
+  pinMode(BTN_PIN, INPUT_PULLUP);
   initMPU();
 
   SPI.begin(TFT_SCLK, -1, TFT_MOSI, TFT_CS);
-  tft.init(SCREEN_W, SCREEN_H); tft.setRotation(0);
+  tft.init(SCREEN_W, SCREEN_H);
+  tft.setRotation(0);
 
   randomSeed(esp_random());
   for (int i = 0; i < 12; i++) g_orbs[i] = { (float)random(12, 228), (float)random(12, 210), 0.25f + random(0, 6) / 10.0f, (uint8_t)random(1, 3), 20, 50 };
@@ -502,6 +492,14 @@ void setup() {
 void loop() {
   server.handleClient();
   unsigned long now = millis();
+
+  // 实体按键（GPIO 1）：短按切换下一个模式
+  if (digitalRead(BTN_PIN) == LOW && now - g_lastBtn > 320) {
+    g_lastBtn = now;
+    g_mode = (g_mode + 1) % 5;
+    g_redraw = true;
+  }
+
   if (now - g_lastMpu >= 65) { g_lastMpu = now; readMPU(); }
   if (g_pomoRun && now - g_lastPomoTick >= 1000) { g_lastPomoTick = now; if (g_pomoSec > 0) g_pomoSec--; else g_pomoRun = false; }
   if (g_sleep) return;
