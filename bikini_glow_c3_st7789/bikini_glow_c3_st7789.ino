@@ -2,16 +2,10 @@
  * ESP32-C3 SuperMini + 1.54" ST7789 (8针) + MPU6050 + 实体按键
  * 风格：深海黑底微光荧光线稿风（精致 NPC 全随机版）
  *
- * 已按你的实物接线图（fishtank-v2-wiring-v2.jpg）完全对应引脚：
- *   [ST7789]            [MPU6050]           [按键]
- *   BL   -> GPIO 5      SDA -> GPIO 8       一脚 -> GPIO 1
- *   SCL  -> GPIO 6      SCL -> GPIO 9       另一脚 -> GND
- *   SDA  -> GPIO 7      VCC -> 3.3V         （短按按键可直接切换 5 个模式！）
- *   CS   -> GPIO 10     GND -> GND
- *   RST  -> GPIO 4
- *   DC   -> GPIO 3
- *   VCC  -> 3.3V
- *   GND  -> GND
+ * 本版重点修复「背光亮但黑屏」：
+ *   1. 显式传入 &SPI 并使用 SPI_MODE3（兼容绝大多数蓝色 1.54" ST7789）
+ *   2. 将 SPI 速率降为 16MHz（杜邦线连接稳如老狗）
+ *   3. 开机增加 0.8 秒「青色闪屏 + 大字 OK」自检，一眼确认屏幕通信成功！
  */
 
 #include <WiFi.h>
@@ -23,7 +17,6 @@
 #include <math.h>
 #include <sys/time.h>
 
-// ===================== 严格对应你的接线图 =====================
 #define TFT_BLK   5
 #define TFT_SCLK  6
 #define TFT_MOSI  7
@@ -43,7 +36,8 @@
 const char* AP_SSID = "BikiniGlow";
 const char* AP_PASS = "12345678";
 
-Adafruit_ST7789 tft = Adafruit_ST7789(TFT_CS, TFT_DC, TFT_RST);
+// 显式绑定 &SPI，避免 ESP32-C3 默认 SPI 实例冲突
+Adafruit_ST7789 tft = Adafruit_ST7789(&SPI, TFT_CS, TFT_DC, TFT_RST);
 WebServer server(80);
 
 constexpr uint16_t rgb(uint8_t r, uint8_t g, uint8_t b) {
@@ -56,8 +50,8 @@ const uint16_t C_TEAL   = rgb(45, 190, 170);
 const uint16_t C_ORB    = rgb(85, 225, 208);
 const uint16_t C_PURPLE = rgb(124, 131, 253);
 const uint16_t C_SPONGE = rgb(253, 224, 71);
-const uint16_t C_PAT    = rgb(255, 126, 182); // 粉色派大星
-const uint16_t C_LIME   = rgb(134, 239, 172); // 派大星绿短裤
+const uint16_t C_PAT    = rgb(255, 126, 182);
+const uint16_t C_LIME   = rgb(134, 239, 172);
 const uint16_t C_CORAL  = rgb(251, 113, 133);
 const uint16_t C_PINK   = rgb(244, 114, 182);
 const uint16_t C_GOLD   = rgb(253, 224, 71);
@@ -125,7 +119,6 @@ void readMPU() {
   g_tiltY = g_tiltY * 0.76f + constrain(gfy * 1.5f, -1.0f, 1.0f) * 0.24f;
   g_tempC = g_tempC * 0.9f + (rt / 340.0f + 36.53f) * 0.1f;
 
-  // 默认关闭扣放自动息屏，防止 MPU6050 装反导致一开机屏幕纯黑（可在网页手动开启）
   if (g_autoFlipSleep) {
     bool down = (gfz < -0.78f);
     if (down != g_sleep) { g_sleep = down; analogWrite(TFT_BLK, g_sleep ? 0 : g_bri); }
@@ -468,20 +461,32 @@ void setupRoutes() {
 void setup() {
   Serial.begin(115200);
   pinMode(TFT_BLK, OUTPUT);
-  analogWrite(TFT_BLK, g_bri);
+  digitalWrite(TFT_BLK, HIGH); // 先全亮背光
   pinMode(BTN_PIN, INPUT_PULLUP);
   initMPU();
 
+  // 关键修复：显式初始化 SPI，使用 SPI_MODE3 + 16MHz 稳定驱动 1.54" ST7789
   SPI.begin(TFT_SCLK, -1, TFT_MOSI, TFT_CS);
-  tft.init(SCREEN_W, SCREEN_H);
+  tft.init(SCREEN_W, SCREEN_H, SPI_MODE3);
+  tft.setSPISpeed(16000000);
   tft.setRotation(0);
+
+  // 开机亮色自检：如果屏幕正常通信，会闪一下青色并显示 "OK!"
+  tft.fillScreen(C_CYAN);
+  tft.setTextColor(C_BG);
+  tft.setTextSize(4);
+  tft.setCursor(76, 102);
+  tft.print("OK!");
+  delay(800);
+
+  analogWrite(TFT_BLK, g_bri);
 
   randomSeed(esp_random());
   for (int i = 0; i < 12; i++) g_orbs[i] = { (float)random(12, 228), (float)random(12, 210), 0.25f + random(0, 6) / 10.0f, (uint8_t)random(1, 3), 20, 50 };
   for (int i = 0; i < MAX_ACTORS; i++) g_actors[i].active = false;
-  spawnActor(1); // 粉色派大星
-  spawnActor(0); // 无网海绵宝宝
-  spawnActor(5); // 魔鬼鱼
+  spawnActor(1);
+  spawnActor(0);
+  spawnActor(5);
 
   WiFi.mode(WIFI_AP); WiFi.softAP(AP_SSID, AP_PASS); delay(100);
   WiFi.setTxPower(WIFI_POWER_8_5dBm);
@@ -493,7 +498,6 @@ void loop() {
   server.handleClient();
   unsigned long now = millis();
 
-  // 实体按键（GPIO 1）：短按切换下一个模式
   if (digitalRead(BTN_PIN) == LOW && now - g_lastBtn > 320) {
     g_lastBtn = now;
     g_mode = (g_mode + 1) % 5;
