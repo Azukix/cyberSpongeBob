@@ -66,7 +66,8 @@ inline uint16_t blend565(uint16_t a, uint16_t b, uint8_t alpha) {
 }
 
 // ===== 调色板 =====
-const uint16_t C_BG       = rgb(4, 12, 26);
+const uint16_t C_BLACK    = 0x0000;          // 纯黑=全息棱镜完全透明
+const uint16_t C_BG       = 0x0000;
 const uint16_t C_BG_TOP   = rgb(2, 8, 22);
 const uint16_t C_BG_BOT   = rgb(8, 24, 48);
 const uint16_t C_SAND     = rgb(12, 30, 48);
@@ -311,8 +312,16 @@ void readMPU() {
   int16_t rt = (Wire.read() << 8) | Wire.read();
 
   float gfx = ax / 16384.0f, gfy = ay / 16384.0f, gfz = az / 16384.0f;
-  g_tiltX = g_tiltX * 0.76f + constrain(gfx * 1.5f, -1.0f, 1.0f) * 0.24f;
-  g_tiltY = g_tiltY * 0.76f + constrain(gfy * 1.5f, -1.0f, 1.0f) * 0.24f;
+  // 按屏幕旋转角度 g_rot 与镜像 g_flipX / g_flipY 同步变换重力方向，确保和棱镜画面完全一致！
+  float rx = gfx, ry = gfy;
+  if (g_rot == 1)      { rx =  gfy; ry = -gfx; }
+  else if (g_rot == 2) { rx = -gfx; ry = -gfy; }
+  else if (g_rot == 3) { rx = -gfy; ry =  gfx; }
+  if (g_flipX) rx = -rx;
+  if (g_flipY) ry = -ry;
+
+  g_tiltX = g_tiltX * 0.72f + constrain(rx * 1.6f, -1.0f, 1.0f) * 0.28f;
+  g_tiltY = g_tiltY * 0.72f + constrain(ry * 1.6f, -1.0f, 1.0f) * 0.28f;
   g_tempC = g_tempC * 0.9f + (rt / 340.0f + 36.53f) * 0.1f;
 
   if (g_autoFlipSleep) {
@@ -326,24 +335,28 @@ void readMPU() {
   float mag = sqrtf(gfx * gfx + gfy * gfy + gfz * gfz);
   if (mag > 2.0f && millis() - g_lastShake > 850) {
     g_lastShake = millis();
-    if (g_mode == 1) g_swingTimer = 14;
-    else if (g_mode == 2) {
+    if (g_mode == 0) {
+      spawnActor(-1);
+    } else if (g_mode == 1) {
+      g_swingTimer = 14;
+    } else if (g_mode == 2) {
       launchFw(60, 72, g_fwType);
       launchFw(120, 52, g_fwType);
       launchFw(180, 74, g_fwType);
     } else if (g_mode == 3) {
-      // 晃动触发一颗流星
-      for (int i = 0; i < 2; i++) if (!g_meteor[i].active) {
-        g_meteor[i] = { true, (float)random(140, 235), (float)random(10, 70), -5.5f, 3.2f, 22, 22 };
-        break;
+      for (int i = 0; i < 2; i++) {
+        g_meteor[i] = { true, (float)random(130, 236), (float)random(10, 68), -5.8f, 3.3f, 22, 22 };
       }
+    } else if (g_mode == 4) {
+      g_astroX = constrain(g_astroX + (random(0, 2) ? 26.0f : -26.0f), 44.0f, 196.0f);
+      g_astroY = constrain(g_astroY - 18.0f, 68.0f, 184.0f);
     }
   }
 }
 
 // ===== 实体化微光角色绘制（带填充 + 动画）=====
 void drawSeaweed(int bx, int by, int h, float phase) {
-  int sway = (int)(sinf(g_t * 1.6f + phase) * 7.0f);
+  int sway = (int)(sinf(g_t * 1.6f + phase) * 7.0f + g_tiltX * 14.0f);
   int x1 = bx + sway / 2;
   int y1 = by - h / 2;
   int x2 = bx + sway;
@@ -358,11 +371,12 @@ void drawSeaweed(int bx, int by, int h, float phase) {
 }
 
 void drawSeabed() {
-  // 底部柔和海床轮廓
+  // 纯黑透明背景：只画荧光海床轮廓线，让画面悬浮在棱镜中
+  int prevH = 214;
   for (int x = 0; x < SCREEN_W; x += 6) {
     int h = 212 + (int)(sinf(x * 0.045f) * 5.0f + cosf(x * 0.09f) * 3.0f);
-    fb->fillRect(x, h, 6, SCREEN_H - h, C_SAND);
-    fb->drawFastHLine(x, h, 6, C_SAND_HI);
+    if (x > 0) fb->drawLine(x - 6, prevH, x, h, C_SAND_HI);
+    prevH = h;
   }
   // 几簇随水波摇曳的海草
   drawSeaweed(26, 220, 48, 0.2f);
@@ -708,14 +722,16 @@ void drawActor(int x, int y, uint8_t tp, int dir, float anim) {
 
 // ===== 模式 0：深海比奇堡 =====
 void renderBikini() {
-  fillVertGrad(C_BG_TOP, C_BG_BOT);
+  fb->fillScreen(C_BLACK);
   drawSeabed();
 
-  // 漂浮发光泡泡
+  // 漂浮发光泡泡（随重力方向明显漂流）
   for (int i = 0; i < 14; i++) {
     Orb& o = g_orbs[i];
-    o.y -= o.spd;
-    o.x += g_tiltX * 0.35f + sinf(g_t * 2.0f + i) * 0.15f;
+    o.y -= o.spd - g_tiltY * 0.45f;
+    o.x += g_tiltX * 1.15f + sinf(g_t * 2.0f + i) * 0.15f;
+    if (o.x < 4) o.x = 236;
+    if (o.x > 236) o.x = 4;
     if (o.y < 6) { o.y = 216; o.x = random(12, 228); }
     fb->drawCircle((int)o.x, (int)o.y, o.r + 1, rgb(22, 88, 102));
     fb->fillCircle((int)o.x, (int)o.y, o.r, C_ORB);
@@ -730,7 +746,8 @@ void renderBikini() {
     Actor& a = g_actors[i];
     if (!a.active) continue;
     int dir = a.vx >= 0 ? 1 : -1;
-    a.x += a.vx + g_tiltX * 0.25f;
+    a.x += a.vx + g_tiltX * 0.85f;
+    if (a.type > 4) a.y = constrain(a.y + g_tiltY * 0.55f, 32.0f, 188.0f);
     if (a.type != 4 && a.type > 3) a.y += sinf(g_t * 2.2f + a.phase) * 0.35f;
     if (a.x < -38 || a.x > 278) { a.active = false; continue; }
     drawActor((int)a.x, (int)a.y, a.type, dir, g_t + a.phase);
@@ -747,7 +764,7 @@ void renderBikini() {
 
 // ===== 模式 1：体感抓水母 =====
 void renderCatchGame() {
-  fillVertGrad(rgb(2, 10, 24), rgb(8, 28, 52));
+  fb->fillScreen(C_BLACK);
   drawSeabed();
 
   g_sbX = constrain(g_sbX + g_tiltX * 4.0f, 22.0f, 182.0f);
@@ -763,8 +780,8 @@ void renderCatchGame() {
 
   for (int i = 0; i < 4; i++) {
     Jelly& j = g_gameJ[i];
-    j.x += j.vx;
-    j.y += j.vy;
+    j.x += j.vx + g_tiltX * 0.45f;
+    j.y += j.vy + g_tiltY * 0.35f;
     if (j.x < 20 || j.x > 220) j.vx = -j.vx;
     if (j.y < 32 || j.y > 184) j.vy = -j.vy;
     if (sqrtf((j.x - netX) * (j.x - netX) + (j.y - netY) * (j.y - netY)) < hitR) {
@@ -831,9 +848,8 @@ void explodeFw(float cx, float cy, uint16_t col, uint8_t tp) {
 void renderFireworks() {
   // 夜空轻微拖尾变暗而不是直接清黑，烟花更绚丽！
   uint16_t* buf = fb->getBuffer();
-  uint16_t bg = rgb(3, 6, 16);
   for (int i = 0; i < SCREEN_W * SCREEN_H; i++) {
-    buf[i] = blend565(buf[i], bg, 65);
+    if (buf[i]) buf[i] = blend565(buf[i], C_BLACK, 72);
   }
 
   if (millis() - g_lastFw > 1050) {
@@ -844,6 +860,7 @@ void renderFireworks() {
   for (int i = 0; i < 3; i++) {
     Rocket& r = g_rock[i];
     if (!r.active) continue;
+    r.x = constrain(r.x + g_tiltX * 0.7f, 16.0f, 224.0f);
     r.y += r.vy;
     if (r.y <= r.ty) { r.active = false; explodeFw(r.x, r.y, r.col, r.type); continue; }
     fb->drawFastVLine((int)r.x, (int)r.y, 9, r.col);
@@ -855,7 +872,8 @@ void renderFireworks() {
     if (!s.active) continue;
     s.x += s.vx;
     s.y += s.vy;
-    s.vy += s.g;
+    s.vx += g_tiltX * 0.14f;
+    s.vy += s.g + g_tiltY * 0.08f;
     s.vx *= 0.96f;
     s.vy *= 0.96f;
     if (--s.life <= 0 || s.x < 1 || s.x >= 238 || s.y < 1 || s.y >= 238) {
@@ -884,21 +902,14 @@ void initStars() {
 }
 
 void renderStarrySky() {
-  // 深邃夜空到微蓝地平线渐变
-  fillVertGrad(rgb(2, 4, 18), rgb(16, 24, 58));
+  // 纯黑背景在棱镜中完全透明，只留星辰弯月与流星悬浮
+  fb->fillScreen(C_BLACK);
 
-  // 微弱银河斜带星云
-  for (int i = 0; i < 9; i++) {
-    int nx = 20 + i * 26;
-    int ny = 185 - i * 19;
-    fb->fillCircle(nx, ny, 22, rgb(18, 26, 62));
-  }
-
-  // 闪烁星星（随 MPU6050 轻微视差移动）
+  // 闪烁星星（随 MPU6050 明显 3D 视差移动）
   for (int i = 0; i < NUM_STARS; i++) {
     Star& s = g_stars[i];
-    int sx = (int)(s.x + g_tiltX * s.depth * 3.5f);
-    int sy = (int)(s.y + g_tiltY * s.depth * 2.5f);
+    int sx = (int)(s.x + g_tiltX * s.depth * 8.5f);
+    int sy = (int)(s.y + g_tiltY * s.depth * 6.5f);
     sx = (sx + SCREEN_W) % SCREEN_W;
     sy = (sy + SCREEN_H) % SCREEN_H;
     float tw = sinf(g_t * s.speed + s.phase) * 0.5f + 0.5f;
@@ -922,11 +933,10 @@ void renderStarrySky() {
   fb->fillCircle(120, 70, 1, C_WHITE);
 
   // 发光弯月
-  int mx = 186 + (int)(g_tiltX * 5.0f);
-  int my = 54 + (int)(g_tiltY * 4.0f);
-  fb->fillCircle(mx, my, 24, rgb(28, 42, 78));
+  int mx = 186 + (int)(g_tiltX * 14.0f);
+  int my = 54 + (int)(g_tiltY * 11.0f);
   fb->fillCircle(mx, my, 17, rgb(254, 246, 198));
-  fb->fillCircle(mx + 8, my - 5, 15, rgb(8, 12, 34));
+  fb->fillCircle(mx + 8, my - 5, 15, C_BLACK);
 
   // 流星
   if (millis() > g_nextMeteorMs) {
@@ -939,8 +949,8 @@ void renderStarrySky() {
   for (int i = 0; i < 2; i++) {
     Meteor& m = g_meteor[i];
     if (!m.active) continue;
-    m.x += m.vx;
-    m.y += m.vy;
+    m.x += m.vx + g_tiltX * 1.1f;
+    m.y += m.vy + g_tiltY * 0.8f;
     if (--m.life <= 0) { m.active = false; continue; }
     int tx = (int)(m.x - m.vx * 5.5f);
     int ty = (int)(m.y - m.vy * 5.5f);
@@ -948,17 +958,18 @@ void renderStarrySky() {
     fb->fillCircle((int)m.x, (int)m.y, 2, C_WHITE);
   }
 
-  // 远山剪影
+  // 远山荧光轮廓线（底部保持纯黑透明）
+  int prevM = 200;
   for (int x = 0; x < SCREEN_W; x += 6) {
     int h = 198 + (int)(sinf(x * 0.032f) * 14.0f + cosf(x * 0.08f) * 6.0f);
-    fb->fillRect(x, h, 6, SCREEN_H - h, rgb(4, 8, 20));
-    fb->drawFastHLine(x, h, 6, rgb(32, 54, 96));
+    if (x > 0) fb->drawLine(x - 6, prevM, x, h, rgb(44, 82, 148));
+    prevM = h;
   }
 }
 
 // ===== 模式 4：太空模式 =====
 void renderSpace() {
-  fillVertGrad(rgb(2, 3, 14), rgb(12, 8, 32));
+  fb->fillScreen(C_BLACK);
 
   // 背景星海
   for (int i = 0; i < NUM_STARS; i++) {
@@ -971,8 +982,8 @@ void renderSpace() {
   }
 
   // 发光土星（带后环、星球、前环层次）
-  int px = 178 + (int)(g_tiltX * 4.0f);
-  int py = 66 + (int)(g_tiltY * 3.0f);
+  int px = 178 + (int)(g_tiltX * 10.0f);
+  int py = 66 + (int)(g_tiltY * 8.0f);
   int ringH = 8 + (int)(sinf(g_t * 0.8f) * 2.0f);
   fb->drawEllipse(px, py, 44, ringH, rgb(120, 102, 210));
   fb->drawEllipse(px, py, 38, ringH - 2, C_CYAN);
@@ -999,7 +1010,7 @@ void renderSpace() {
   g_ufoX += 0.9f;
   if (g_ufoX > 280) g_ufoX = -40;
   int ux = (int)g_ufoX;
-  int uy = 196 + (int)(sinf(g_t * 3.0f) * 5.0f);
+  int uy = constrain(196 + (int)(sinf(g_t * 3.0f) * 5.0f + g_tiltY * 18.0f), 150, 224);
   fb->fillEllipse(ux, uy - 4, 8, 6, rgb(20, 74, 88));
   fb->drawEllipse(ux, uy - 4, 8, 6, C_CYAN);
   fb->fillEllipse(ux, uy, 18, 5, rgb(44, 58, 86));
@@ -1010,8 +1021,8 @@ void renderSpace() {
   fb->fillCircle(ux + 9, uy + 1, 1, lightCol);
 
   // 可爱漂浮宇航员（跟随倾斜轻微漂移 + 摆手蹬腿）
-  g_astroX = constrain(g_astroX + g_tiltX * 1.4f, 44.0f, 196.0f);
-  g_astroY = constrain(g_astroY + g_tiltY * 1.2f, 68.0f, 184.0f);
+  g_astroX = constrain(g_astroX + g_tiltX * 2.8f, 44.0f, 196.0f);
+  g_astroY = constrain(g_astroY + g_tiltY * 2.4f, 68.0f, 184.0f);
   int ax = (int)g_astroX;
   int ay = (int)g_astroY + (int)(sinf(g_t * 2.2f) * 8.0f);
   int aArm = (int)(sinf(g_t * 3.1f) * 5.0f);
@@ -1127,14 +1138,14 @@ void renderFlipClock() {
   if (g_flipM < 1.0f) g_flipM = min(1.0f, g_flipM + 0.14f);
   if (g_flipH < 1.0f) g_flipH = min(1.0f, g_flipH + 0.14f);
 
-  uint16_t bgTop  = g_clkTheme ? rgb(14, 9, 6) : rgb(4, 8, 18);
-  uint16_t bgBot  = g_clkTheme ? rgb(24, 14, 8) : rgb(10, 18, 36);
+  uint16_t bgTop  = C_BLACK;
+  uint16_t bgBot  = C_BLACK;
   uint16_t cardBg = g_clkTheme ? C_CARD_AMB : C_CARD;
   uint16_t border = g_clkTheme ? C_CARD_AB : C_CARD_HI;
   uint16_t fg     = g_clkTheme ? C_ORANGE : C_CYAN;
   uint16_t accent = g_clkTheme ? C_GOLD : C_PURPLE;
 
-  fillVertGrad(bgTop, bgBot);
+  fb->fillScreen(C_BLACK);
 
   // 顶部日期栏
   fb->setTextSize(2);
@@ -1243,7 +1254,7 @@ void drawMediaFrame(uint16_t idx) {
 
 void renderMedia() {
   if (!g_hasMedia) {
-    fillVertGrad(rgb(4, 10, 22), rgb(12, 22, 42));
+    fb->fillScreen(C_BLACK);
     fb->drawRoundRect(26, 68, 188, 104, 14, C_CARD_HI);
     fb->setTextSize(2);
     fb->setTextColor(C_CYAN);
