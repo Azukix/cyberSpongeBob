@@ -1354,30 +1354,90 @@ document.getElementById('pad').addEventListener('pointerdown',e=>{const r=e.curr
 
 const to565=(rgba,w,h)=>{const out=new Uint8Array(w*h*2);let j=0;for(let i=0;i<rgba.length;i+=4){const r=rgba[i],g=rgba[i+1],b=rgba[i+2];const c=((r&0xF8)<<8)|((g&0xFC)<<3)|(b>>3);out[j++]=c&0xFF;out[j++]=(c>>8)&0xFF;}return out;};
 const drawCover=(ctx,src,sw,sh,dw,dh)=>{const sc=Math.max(dw/sw,dh/sh);const nw=sw*sc,nh=sh*sc;ctx.fillStyle='#000';ctx.fillRect(0,0,dw,dh);ctx.drawImage(src,(dw-nw)/2,(dh-nh)/2,nw,nh);};
+function decodeGif(bytes,maxF){
+  let p=0;const r16=()=>{const v=bytes[p]|(bytes[p+1]<<8);p+=2;return v;};
+  if(String.fromCharCode(bytes[0],bytes[1],bytes[2])!=='GIF')throw new Error('not gif');
+  p=6;const W=r16(),H=r16(),pf=bytes[p++],gf=pf&0x80,gs=gf?(1<<((pf&7)+1)):0;p+=2;
+  const gct=gf?bytes.slice(p,p+gs*3):null;p+=gs*3;
+  const lzw=(mc,d,len)=>{
+    const cl=1<<mc,eoi=cl+1;let cs=mc+1,nc=eoi+1,mk=(1<<cs)-1,bb=0,bc=0,dp=0,op=0,oc=-1,fb=0;
+    const pre=new Int32Array(4096),suf=new Uint8Array(4096),st=new Uint8Array(4096),out=new Uint8Array(len);
+    for(let i=0;i<cl;i++)suf[i]=i;
+    while(op<len){
+      while(bc<cs){if(dp>=d.length)return out;bb|=d[dp++]<<bc;bc+=8;}
+      let c=bb&mk;bb>>=cs;bc-=cs;
+      if(c===cl){cs=mc+1;mk=(1<<cs)-1;nc=eoi+1;oc=-1;continue;}
+      if(c===eoi)break;
+      if(oc===-1){out[op++]=suf[c];oc=c;fb=suf[c];continue;}
+      let ic=c,sp=0;if(c>=nc){st[sp++]=fb;c=oc;}
+      while(c>=cl&&sp<4095){st[sp++]=suf[c];c=pre[c];}
+      fb=suf[c];st[sp++]=fb;
+      while(sp>0&&op<len)out[op++]=st[--sp];
+      if(nc<4096){pre[nc]=oc;suf[nc]=fb;nc++;if(nc===(1<<cs)&&cs<12){cs++;mk=(1<<cs)-1;}}
+      oc=ic;
+    }
+    return out;
+  };
+  const frames=[],comp=new Uint8ClampedArray(W*H*4);
+  let delay=90,trans=-1,disp=0;
+  while(p<bytes.length&&frames.length<maxF){
+    const blk=bytes[p++];
+    if(blk===0x3B)break;
+    if(blk===0x21){
+      const lbl=bytes[p++];
+      if(lbl===0xF9){p++;const f=bytes[p++];disp=(f>>2)&7;const tf=f&1;delay=r16()*10;if(delay<50)delay=90;trans=tf?bytes[p++]:(p++,-1);p++;}
+      else{let n;while((n=bytes[p++])>0)p+=n;}
+    }else if(blk===0x2C){
+      const ix=r16(),iy=r16(),iw=r16(),ih=r16(),lp=bytes[p++],lf=lp&0x80,il=lp&0x40,ls=lf?(1<<((lp&7)+1)):0;
+      const ct=lf?bytes.slice(p,p+ls*3):gct;p+=ls*3;
+      const mc=bytes[p++],ch=[];let tot=0,n;
+      while((n=bytes[p++])>0){ch.push(bytes.subarray(p,p+n));tot+=n;p+=n;}
+      const raw=new Uint8Array(tot);let off=0;for(const c of ch){raw.set(c,off);off+=c.length;}
+      const idx=lzw(mc,raw,iw*ih),prev=disp===3?comp.slice():null;
+      let row=0,pa=0;const sa=[0,4,2,1],st=[8,8,4,2];
+      for(let sy=0;sy<ih;sy++){
+        let dy=il?(iy+row):(iy+sy);
+        if(il){row+=st[pa];while(row>=ih&&pa<3){pa++;row=sa[pa];}}
+        if(dy<0||dy>=H)continue;
+        for(let sx=0;sx<iw;sx++){
+          const dx=ix+sx;if(dx<0||dx>=W)continue;
+          const ci=idx[sy*iw+sx];if(ci===trans)continue;
+          const o=(dy*W+dx)*4;comp[o]=ct[ci*3];comp[o+1]=ct[ci*3+1];comp[o+2]=ct[ci*3+2];comp[o+3]=255;
+        }
+      }
+      frames.push({rgba:comp.slice(),delay});
+      if(disp===2){for(let sy=0;sy<ih;sy++){const dy=iy+sy;if(dy<0||dy>=H)continue;for(let sx=0;sx<iw;sx++){const dx=ix+sx;if(dx<0||dx>=W)continue;const o=(dy*W+dx)*4;comp[o]=comp[o+1]=comp[o+2]=comp[o+3]=0;}}}
+      else if(disp===3&&prev)comp.set(prev);
+      trans=-1;disp=0;
+    }else break;
+  }
+  return{W,H,frames};
+}
 async function upMedia(){
   const inp=document.getElementById('mf'),st=document.getElementById('upst');
   if(!inp.files.length){st.textContent='请先选择图片或动图';return;}
-  const file=inp.files[0];st.textContent='转换中...';
+  const file=inp.files[0];st.textContent='解析中...';
   try{
     let w=240,h=240,frames=[],delayMs=90;
     const pv=document.getElementById('pv').getContext('2d');
-    if((file.type==='image/gif'||file.name.toLowerCase().endsWith('.gif'))&&'ImageDecoder' in window){
-      const buf=await file.arrayBuffer();
-      const dec=new ImageDecoder({data:buf,type:'image/gif'});
-      await dec.tracks.ready;
-      const tr=dec.tracks.selectedTrack;
-      const maxF=Math.min(tr.frameCount||1,28);
-      if(maxF>1){w=120;h=120;}
+    const isGif=(file.type==='image/gif'||file.name.toLowerCase().endsWith('.gif'));
+    if(isGif){
+      // 纯 JS 离线 GIF 解码：兼容 vivo/OPPO/小米/Safari/Chrome 及 HTTP 局域网！
+      const buf=new Uint8Array(await file.arrayBuffer());
+      const gif=decodeGif(buf,48);
+      if(!gif.frames.length)throw new Error('empty gif');
+      let picked=gif.frames;
+      if(picked.length>28){const s=[];for(let i=0;i<28;i++)s.push(picked[Math.floor(i*picked.length/28)]);picked=s;}
+      if(picked.length>1){w=120;h=120;}
+      delayMs=Math.min(400,Math.max(60,picked[0].delay||90));
+      const tmp=document.createElement('canvas');tmp.width=gif.W;tmp.height=gif.H;const tx=tmp.getContext('2d');
       const cv=document.createElement('canvas');cv.width=w;cv.height=h;const cx=cv.getContext('2d');
-      for(let i=0;i<maxF;i++){
-        const res=await dec.decode({frameIndex:i});
-        if(i===0&&res.image.duration)delayMs=Math.min(400,Math.max(60,Math.round(res.image.duration/1000)));
-        drawCover(cx,res.image,res.image.displayWidth,res.image.displayHeight,w,h);
+      for(let i=0;i<picked.length;i++){
+        tx.putImageData(new ImageData(picked[i].rgba,gif.W,gif.H),0,0);
+        drawCover(cx,tmp,gif.W,gif.H,w,h);
         if(i===0)drawCover(pv,cv,w,h,120,120);
         frames.push(to565(cx.getImageData(0,0,w,h).data,w,h));
-        res.image.close();
       }
-      dec.close();
     }else{
       const bmp=await createImageBitmap(file);
       const cv=document.createElement('canvas');cv.width=w;cv.height=h;const cx=cv.getContext('2d');
@@ -1394,8 +1454,8 @@ async function upMedia(){
     const fd=new FormData();
     fd.append('f',new Blob([hdr,...frames],{type:'application/octet-stream'}),'media.bin');
     const r=await fetch('/upload',{method:'POST',body:fd});
-    st.textContent=r.ok?`已显示！${frames.length}帧`:'上传失败';
-  }catch(e){st.textContent='转换失败，换张图试试';}
+    st.textContent=r.ok?`已显示！${frames.length}帧 · ${(total/1024).toFixed(0)}KB`:'上传失败';
+  }catch(e){st.textContent='解析失败，换个GIF/图试试';}
 }
 </script></body></html>
 )rawliteral";
