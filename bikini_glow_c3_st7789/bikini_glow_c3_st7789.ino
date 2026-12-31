@@ -7,7 +7,7 @@
  *   2. 实心深海微光填充 + 荧光描边：告别“透明线稿”，角色/鱼/组件清晰饱满
  *   3. 全角色与鱼类动态动作：摇尾摆鳍、摆手迈腿、眨眼、触手波浪、水母呼吸伸缩、河豚鼓气
  *   4. 实体按键可靠防抖切换（按下即切 + 顶部模式提示条）
- *   5. 新增「星空模式」「太空模式」，时钟升级为「翻页时钟」（带翻页动画），移除番茄钟。
+ *   5. 新增「星空模式」「太空模式」，时钟升级为「翻页时钟」（带翻页动画），移除番茄钟
  */
 
 #include <WiFi.h>
@@ -3257,7 +3257,7 @@ void spawnIngot(bool burst) {
   const int crownX[3] = { -48, 0, 48 };
   const int crownY[3] = { 96, 62, 86 };
   int b = random(0, 3);
-  int sx = constrain(120 + g_lastTreeSway + crownX[b] + random(-18, 19), 42, 198);
+  int sx = constrain((int)(120 + g_lastTreeSway + crownX[b] + random(-18, 19)), 42, 198);
   int sy = crownY[b] + random(-12, 14);
   for (int i = 0; i < MAX_INGOTS; i++) {
     if (!g_ingots[i].active) {
@@ -3296,6 +3296,7 @@ void initMPU() {
 }
 
 void launchFw(int tx, int ty, uint8_t forced);
+void spawnActor(int forcedType);
 
 void readMPU() {
   if (!g_mpuOk) return;
