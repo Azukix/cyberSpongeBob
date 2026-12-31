@@ -24,11 +24,11 @@ jobs:
           arduino-cli lib install "Adafruit GFX Library"
           arduino-cli lib install "Adafruit ST7735 and ST7789 Library"
 
-      - name: Compile sketch (with USB CDC enabled)
+      - name: Compile sketch (with USB CDC + Huge App 3MB partition)
         run: |
           mkdir -p build_out
           arduino-cli compile \
-            --fqbn esp32:esp32:esp32c3:CDCOnBoot=cdc \
+            --fqbn esp32:esp32:esp32c3:CDCOnBoot=cdc,PartitionScheme=huge_app \
             --output-dir build_out \
             bikini_glow_c3_st7789
 
